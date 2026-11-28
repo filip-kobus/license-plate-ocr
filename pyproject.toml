@@ -7,9 +7,19 @@ requires-python = ">=3.13"
 dependencies = [
     "numpy>=2.5.5",
     "opencv-python-headless>=5.1.0.95",
+    "torch>=2.15.0",
 ]
 
 [dependency-groups]
 dev = [
     "ipykernel>=7.4.0",
 ]
+
+# CPU-only PyTorch: no GPU on this machine, and the CPU wheels are ~10x smaller.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
