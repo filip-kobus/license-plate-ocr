@@ -1,18 +1,17 @@
 import argparse
-import csv
-import tempfile
-from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from config import (
-    DATA_DIR,
     DATA_SOURCE_DIR,
-    DEFAULT_PLATE_HEIGHT,
     EXCLUDED_VEHICLE_TYPES,
-    SPLIT_NAMES,
+    ONE_ROW_PLATE_HEIGHT,
+    TWO_ROW_PLATE_HEIGHT,
+    TWO_ROW_MAX_ASPECT,
 )
 
 
@@ -107,11 +106,33 @@ def get_license_plate(track_id: int, source_dir: Path = DATA_SOURCE_DIR) -> str:
     return plate
 
 
+def plate_size(corners: np.ndarray) -> tuple[float, float]:
+    """Plate (width, height) in source pixels, averaging opposite sides."""
+    corners = np.asarray(corners, dtype=np.float32)
+    width = (np.linalg.norm(corners[1] - corners[0]) + np.linalg.norm(corners[2] - corners[3])) / 2
+    height = (np.linalg.norm(corners[3] - corners[0]) + np.linalg.norm(corners[2] - corners[1])) / 2
+    return float(width), float(height)
+
+
+def plate_rows(corners: np.ndarray) -> int:
+    """1 for car plates, 2 for two-row (motorcycle) plates, by aspect ratio."""
+    width, height = plate_size(corners)
+    return 2 if width / height < TWO_ROW_MAX_ASPECT else 1
+
+
+def plate_height(corners: np.ndarray) -> int:
+    """Target height of the rectified plate, depending on its layout."""
+    return TWO_ROW_PLATE_HEIGHT if plate_rows(corners) == 2 else ONE_ROW_PLATE_HEIGHT
+
+
 def rectify_plate(
     image: np.ndarray,
     corners: np.ndarray,
-    output_height: int = DEFAULT_PLATE_HEIGHT,
+    output_height: int | None = None,
 ) -> np.ndarray:
+    """Warp the plate to a rectangle; height defaults to `plate_height(corners)`."""
+    if output_height is None:
+        output_height = plate_height(corners)
     if output_height < 1:
         raise ValueError(f"Output height must be positive, got {output_height}")
     if image.ndim != 3 or image.shape[2] != 3:
@@ -168,13 +189,15 @@ def _plate_transform(
 def char_boxes_in_crop(
     char_boxes: np.ndarray,
     corners: np.ndarray,
-    output_height: int = DEFAULT_PLATE_HEIGHT,
+    output_height: int | None = None,
 ) -> np.ndarray:
     """Map source-image character boxes to integer (x, y, w, h) in the crop.
 
     Each box's four corners are warped with the plate's perspective transform
     and the result is the clipped axis-aligned bounding box in the crop.
     """
+    if output_height is None:
+        output_height = plate_height(corners)
     transform, output_width = _plate_transform(corners, output_height)
     char_boxes = np.asarray(char_boxes, dtype=np.float32)
     x, y, w, h = (char_boxes[:, i] for i in range(4))
@@ -198,209 +221,122 @@ def char_boxes_in_crop(
     return np.stack([x0, y0, x1 - x0, y1 - y0], axis=1).astype(np.int32)
 
 
-def _iter_images(source_dir: Path) -> Iterator[tuple[str, Path, Path]]:
-    for split_name in SPLIT_NAMES:
-        split_directory = source_dir / split_name
-        if not split_directory.is_dir():
-            raise FileNotFoundError(f"Dataset split not found: {split_directory}")
+@dataclass(frozen=True)
+class PlateSample:
+    """One annotated frame. Coordinates are in source-image pixels."""
 
-        track_directories = sorted(
-            path for path in split_directory.iterdir() if path.is_dir()
-        )
-        if not track_directories:
-            raise ValueError(f"No track directories found in {split_directory}")
-
-        for track_directory in track_directories:
-            images = sorted(track_directory.glob("*.png"))
-            if not images:
-                raise ValueError(f"No PNG images found in {track_directory}")
-            for image_path in images:
-                yield split_name, track_directory, image_path
+    image_path: Path
+    split: str
+    track_id: str
+    vehicle_type: str
+    plate: str
+    corners: np.ndarray
+    char_boxes: np.ndarray
 
 
-def prepare_dataset(
+def load_samples(
+    split: str,
     source_dir: Path = DATA_SOURCE_DIR,
-    output_dir: Path = DATA_DIR,
-    output_height: int = DEFAULT_PLATE_HEIGHT,
     excluded_vehicle_types: tuple[str, ...] = EXCLUDED_VEHICLE_TYPES,
-) -> int:
-    source_dir = Path(source_dir)
-    output_dir = Path(output_dir)
-    if not source_dir.is_dir():
-        raise FileNotFoundError(f"Source dataset not found: {source_dir}")
-    if output_dir.exists():
-        raise FileExistsError(
-            f"Output directory already exists: {output_dir}. "
-            "Move it aside before preparing the dataset again."
+) -> list[PlateSample]:
+    """Read the annotations of one split (no images are decoded)."""
+    split_directory = Path(source_dir) / split
+    if not split_directory.is_dir():
+        raise FileNotFoundError(f"Dataset split not found: {split_directory}")
+
+    samples = []
+    for annotation_path in sorted(split_directory.glob("*/*.txt")):
+        vehicle_type = parse_vehicle_type(annotation_path)
+        if vehicle_type in excluded_vehicle_types:
+            continue
+        image_path = annotation_path.with_suffix(".png")
+        if not image_path.is_file():
+            raise FileNotFoundError(f"Image not found for {annotation_path}")
+        plate, corners = parse_annotation(annotation_path)
+        samples.append(
+            PlateSample(
+                image_path=image_path,
+                split=split,
+                track_id=annotation_path.parent.name,
+                vehicle_type=vehicle_type,
+                plate=plate,
+                corners=corners,
+                char_boxes=parse_char_boxes(annotation_path, plate),
+            )
         )
-    if output_height < 1:
-        raise ValueError(f"Output height must be positive, got {output_height}")
-
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    count = 0
-    with tempfile.TemporaryDirectory(
-        prefix=f".{output_dir.name}-",
-        dir=output_dir.parent,
-    ) as temporary_directory:
-        staged_output = Path(temporary_directory) / output_dir.name
-        staged_output.mkdir()
-        labels_path = staged_output / "labels.csv"
-        characters_path = staged_output / "characters.csv"
-
-        with (
-            labels_path.open("w", encoding="utf-8", newline="") as labels_file,
-            characters_path.open("w", encoding="utf-8", newline="") as chars_file,
-        ):
-            writer = csv.DictWriter(
-                labels_file,
-                fieldnames=("split", "track_id", "image", "plate"),
-            )
-            writer.writeheader()
-            char_writer = csv.DictWriter(
-                chars_file,
-                fieldnames=(
-                    "split", "track_id", "plate_image", "image",
-                    "position", "char", "x", "y", "width", "height",
-                ),
-            )
-            char_writer.writeheader()
-
-            for split_name, track_directory, image_path in _iter_images(source_dir):
-                annotation_path = image_path.with_suffix(".txt")
-                if not annotation_path.is_file():
-                    raise FileNotFoundError(
-                        f"Annotation not found for image {image_path}"
-                    )
-
-                if parse_vehicle_type(annotation_path) in excluded_vehicle_types:
-                    continue
-                plate, corners = parse_annotation(annotation_path)
-                image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-                if image is None:
-                    raise ValueError(f"Could not read image: {image_path}")
-                crop = rectify_plate(image, corners, output_height)
-                char_boxes = char_boxes_in_crop(
-                    parse_char_boxes(annotation_path, plate),
-                    corners,
-                    output_height,
-                )
-
-                relative_image_path = (
-                    Path(split_name)
-                    / track_directory.name
-                    / f"{image_path.stem}.png"
-                )
-                destination_path = staged_output / relative_image_path
-                destination_path.parent.mkdir(parents=True, exist_ok=True)
-                if not cv2.imwrite(str(destination_path), crop):
-                    raise OSError(f"Could not write image: {destination_path}")
-
-                writer.writerow(
-                    {
-                        "split": split_name,
-                        "track_id": track_directory.name,
-                        "image": relative_image_path.as_posix(),
-                        "plate": plate,
-                    }
-                )
-
-                for position, (char, box) in enumerate(
-                    zip(plate, char_boxes, strict=True), start=1
-                ):
-                    x, y, width, height = (int(value) for value in box)
-                    if width == 0 or height == 0:
-                        raise ValueError(
-                            f"Character {position} of {image_path} falls "
-                            "outside the plate crop"
-                        )
-                    char_relative_path = (
-                        Path("characters")
-                        / split_name
-                        / track_directory.name
-                        / f"{image_path.stem}_{position}.png"
-                    )
-                    char_destination = staged_output / char_relative_path
-                    char_destination.parent.mkdir(parents=True, exist_ok=True)
-                    char_crop = crop[y : y + height, x : x + width]
-                    if not cv2.imwrite(str(char_destination), char_crop):
-                        raise OSError(f"Could not write image: {char_destination}")
-                    char_writer.writerow(
-                        {
-                            "split": split_name,
-                            "track_id": track_directory.name,
-                            "plate_image": relative_image_path.as_posix(),
-                            "image": char_relative_path.as_posix(),
-                            "position": position,
-                            "char": char,
-                            "x": x,
-                            "y": y,
-                            "width": width,
-                            "height": height,
-                        }
-                    )
-                count += 1
-
-        if count == 0:
-            raise ValueError(f"No images found in source dataset: {source_dir}")
-        staged_output.rename(output_dir)
-
-    return count
+    if not samples:
+        raise ValueError(f"No samples found in {split_directory}")
+    return samples
 
 
-def _positive_integer(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return number
+@dataclass(frozen=True)
+class PlateRegion:
+    """Source pixels around one plate, cut out once and kept in memory.
+
+    Decoding a full 1920x1080 PNG takes ~80 ms, while rectifying a plate takes
+    under 1 ms. Keeping only this small region lets the plate be rectified on
+    the fly (with any height or corner jitter) without decoding again.
+    Coordinates are relative to the region's top-left corner.
+    """
+
+    sample: PlateSample
+    image: np.ndarray
+    corners: np.ndarray
+    char_boxes: np.ndarray
+
+
+def load_plate_region(sample: PlateSample, margin: float = 0.5) -> PlateRegion:
+    """Decode the frame and keep the plate plus `margin` x plate height around it."""
+    image = cv2.imread(str(sample.image_path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError(f"Could not read image: {sample.image_path}")
+
+    corners = sample.corners
+    pad = margin * float(np.ptp(corners[:, 1]))
+    x0 = max(0, int(np.floor(corners[:, 0].min() - pad)))
+    y0 = max(0, int(np.floor(corners[:, 1].min() - pad)))
+    x1 = min(image.shape[1], int(np.ceil(corners[:, 0].max() + pad)) + 1)
+    y1 = min(image.shape[0], int(np.ceil(corners[:, 1].max() + pad)) + 1)
+
+    offset = np.asarray([x0, y0], dtype=np.float32)
+    char_boxes = sample.char_boxes.copy()
+    char_boxes[:, :2] -= offset
+    return PlateRegion(
+        sample=sample,
+        image=image[y0:y1, x0:x1].copy(),
+        corners=corners - offset,
+        char_boxes=char_boxes,
+    )
+
+
+def load_plate_regions(
+    samples: list[PlateSample], margin: float = 0.5, workers: int = 8
+) -> list[PlateRegion]:
+    """Load many regions in parallel (OpenCV releases the GIL while decoding)."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda s: load_plate_region(s, margin), samples))
+
+
+def rectify_region(
+    region: PlateRegion, output_height: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the rectified plate and its character boxes (x, y, w, h) in it.
+
+    The height defaults to `plate_height` for the plate's layout.
+    """
+    if output_height is None:
+        output_height = plate_height(region.corners)
+    crop = rectify_plate(region.image, region.corners, output_height)
+    boxes = char_boxes_in_crop(region.char_boxes, region.corners, output_height)
+    return crop, boxes
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Rectify and resize license-plate crops from the dataset."
-    )
-    parser.add_argument(
-        "track_id",
-        nargs="?",
-        type=int,
-        help="Print the plate label for a track instead of preparing the dataset.",
-    )
-    parser.add_argument(
-        "--height",
-        type=_positive_integer,
-        default=DEFAULT_PLATE_HEIGHT,
-        help=f"Crop height in pixels (default: {DEFAULT_PLATE_HEIGHT}).",
-    )
-    parser.add_argument(
-        "--source-dir",
-        type=Path,
-        default=DATA_SOURCE_DIR,
-        help="Directory containing the original dataset.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=DATA_DIR,
-        help="Destination for rectified crops and labels.csv.",
-    )
-    parser.add_argument(
-        "--include-motorcycles",
-        action="store_true",
-        help="Keep motorcycle plates (skipped by default).",
-    )
+    parser = argparse.ArgumentParser(description="Print the plate label of a track.")
+    parser.add_argument("track_id", type=int, help="Track number, 1-150.")
+    parser.add_argument("--source-dir", type=Path, default=DATA_SOURCE_DIR)
     args = parser.parse_args()
-
-    if args.track_id is not None:
-        print(get_license_plate(args.track_id, args.source_dir))
-        return
-
-    excluded = () if args.include_motorcycles else EXCLUDED_VEHICLE_TYPES
-    count = prepare_dataset(
-        args.source_dir, args.output_dir, args.height, excluded
-    )
-    print(
-        f"Prepared {count} plate crops at height {args.height}px "
-        f"in {args.output_dir}"
-    )
+    print(get_license_plate(args.track_id, args.source_dir))
 
 
 if __name__ == "__main__":
